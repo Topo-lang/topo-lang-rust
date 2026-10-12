@@ -1,5 +1,6 @@
 #include "RustEmitter.h"
 #include "topo/Stdlib/Types.h"
+#include "topo/Transpile/EmissionValidation.h"
 #include <functional>
 #include <map>
 #include <set>
@@ -113,6 +114,7 @@ static std::string mapContainerType(const std::string& name) {
 
 EmitResult RustEmitter::emit(const TranspileModule& module) {
     EmitResult result;
+    result.errors = validateEmission(module);
 
     // Group types and functions by namespace prefix
     struct NsGroup {
@@ -501,7 +503,16 @@ std::string RustEmitter::emitExpr(const Expr& expr, const TypeNode* expected) {
     }
     case Expr::Kind::Call: {
         const auto& e = static_cast<const CallExpr&>(expr);
-        std::string result = e.callee + "(";
+        std::string receiver;
+        if (e.receiver) {
+            receiver = emitExpr(*e.receiver);
+            const auto kind = e.receiver->kind();
+            if (kind != Expr::Kind::VarRef && kind != Expr::Kind::Call &&
+                kind != Expr::Kind::MemberAccess && kind != Expr::Kind::Index &&
+                kind != Expr::Kind::Construct) receiver = "(" + receiver + ")";
+            receiver += ".";
+        }
+        std::string result = receiver + e.callee + "(";
         for (size_t i = 0; i < e.args.size(); ++i) {
             if (i > 0) result += ", ";
             result += emitExpr(*e.args[i]);
@@ -551,6 +562,9 @@ std::string RustEmitter::emitExpr(const Expr& expr, const TypeNode* expected) {
         result += ")";
         return result;
     }
+    case Expr::Kind::MethodReference:
+        // validateEmission records a hard error before any placeholder is returned.
+        return "()";
     case Expr::Kind::Lambda: {
         const auto& e = static_cast<const LambdaExpr&>(expr);
         // Rust closures: |params| { body }
@@ -797,6 +811,7 @@ static void collectAssignTargetsExpr(const Expr& expr, std::unordered_set<std::s
     }
     case Expr::Kind::Call: {
         const auto& e = static_cast<const CallExpr&>(expr);
+        if (e.receiver) collectAssignTargetsExpr(*e.receiver, out);
         for (const auto& a : e.args)
             if (a) collectAssignTargetsExpr(*a, out);
         return;
@@ -834,6 +849,11 @@ static void collectAssignTargetsExpr(const Expr& expr, std::unordered_set<std::s
         if (e.condition) collectAssignTargetsExpr(*e.condition, out);
         if (e.trueExpr) collectAssignTargetsExpr(*e.trueExpr, out);
         if (e.falseExpr) collectAssignTargetsExpr(*e.falseExpr, out);
+        return;
+    }
+    case Expr::Kind::MethodReference: {
+        const auto& ref = static_cast<const MethodReferenceExpr&>(expr);
+        if (ref.receiver) collectAssignTargetsExpr(*ref.receiver, out);
         return;
     }
     case Expr::Kind::Literal:
