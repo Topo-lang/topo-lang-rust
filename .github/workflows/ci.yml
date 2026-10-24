@@ -212,14 +212,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14]
+        os: [macos-15]
     steps:
       - uses: actions/checkout@v5
 
-      # liblldb (topo-debug link), libclang (topo-lang-cpp's extractor build,
-      # part of the lang-cpp ENABLE_LLVM install this job depends on).
+      # Homebrew provides LLDB separately from LLVM 22. The adapter uses its
+      # public API; the extractor and compiler keep the LLVM 22 toolchain.
       - name: Install build deps + LLVM (macos)
-        run: brew install ninja llvm@22 rust rust-analyzer
+        run: brew install ninja llvm@22 lldb rust rust-analyzer
 
       - name: Point find_package(LLVM/Clang) at brew llvm@22 (macos)
         run: |
@@ -227,6 +227,11 @@ jobs:
           echo "LLVM_DIR=${BREW_LLVM}/lib/cmake/llvm"   >> "$GITHUB_ENV"
           echo "Clang_DIR=${BREW_LLVM}/lib/cmake/clang" >> "$GITHUB_ENV"
           echo "${BREW_LLVM}/bin" >> "$GITHUB_PATH"
+          LLDB_ROOT="$(brew --prefix lldb)"
+          test -f "${LLDB_ROOT}/include/lldb/API/SBDebugger.h"
+          test -f "${LLDB_ROOT}/lib/liblldb.dylib"
+          echo "TOPO_LLDB_ROOT=${LLDB_ROOT}" >> "$GITHUB_ENV"
+          echo "TOPO_LLDB_LLVM_ROOT=$(brew --prefix llvm)" >> "$GITHUB_ENV"
 
       - name: Export GHA cache env (for vcpkg x-gha backend)
         uses: actions/github-script@v8
@@ -309,6 +314,7 @@ jobs:
                 -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP}/topo-install" \
                 -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/topo-install;${LLVM_ROOT}" \
                 -DCMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+                -DTOPO_LANG_CPP_LLDB_ROOT="${TOPO_LLDB_ROOT}" \
                 -DTOPO_LANG_CPP_ENABLE_LLVM=ON -DTOPO_LANG_CPP_BUILD_TESTS=OFF
           cmake --build "${RUNNER_TEMP}/lang-cpp-llvm-build" --target install
 
@@ -349,11 +355,11 @@ jobs:
         run: cmake --build build --target topo-lang-rust-check-tests
 
       # Relocatable-install gate — mirrors topo-lang-cpp's topo-debug-cpp gate.
-      # brew's liblldb has a VERSIONED basename (liblldb.22.1.7.dylib), so the
+      # brew's liblldb has a VERSIONED basename, so the
       # bundle uses the exact name the rewritten load command records; liblldb
       # itself then pulls @rpath/libLLVM + @rpath/libclang-cpp through its own
-      # embedded @loader_path/../lib rpath, so the closure bundles those two
-      # as well.
+      # embedded @loader_path/../lib rpath. Bundle those dependencies from
+      # LLDB's LLVM installation, separately from the LLVM 22 compiler.
       - name: Verify relocatable topo-debug-rust (@rpath liblldb) (macos)
         run: |
           set -euo pipefail
@@ -368,15 +374,15 @@ jobs:
           otool -L "$BIN" | grep -qE '@rpath/liblldb[^ ]*\.dylib' \
             || { echo "FAIL: no @rpath/liblldb load command"; exit 1; }
           # No exact-patch Homebrew keg may survive as an rpath — the install
-          # step rewrites …/Cellar/llvm*/<ver>/lib to the stable opt form.
-          if otool -l "$BIN" | grep -E 'path .*/Cellar/llvm[^/]*/[0-9]'; then
-            echo "FAIL: installed topo-debug-rust still carries a versioned Cellar LLVM rpath"; exit 1
+          # step rewrites versioned LLVM/LLDB Cellar paths to stable opt forms.
+          if otool -l "$BIN" | grep -E 'path .*/Cellar/(llvm|lldb)[^/]*/[0-9]'; then
+            echo "FAIL: installed topo-debug-rust still carries a versioned Cellar LLVM/LLDB rpath"; exit 1
           fi
           mkdir -p "$PREFIX/lib"
           LLDB_NAME="$(otool -L "$BIN" | sed -n 's|^[[:space:]]*@rpath/\(liblldb[^ ]*\.dylib\).*|\1|p' | head -1)"
-          cp -L "$(brew --prefix llvm@22)/lib/$LLDB_NAME"         "$PREFIX/lib/$LLDB_NAME"
-          cp -L "$(brew --prefix llvm@22)/lib/libLLVM.dylib"      "$PREFIX/lib/"
-          cp -L "$(brew --prefix llvm@22)/lib/libclang-cpp.dylib" "$PREFIX/lib/"
+          cp -L "${TOPO_LLDB_ROOT}/lib/$LLDB_NAME"              "$PREFIX/lib/$LLDB_NAME"
+          cp -L "${TOPO_LLDB_LLVM_ROOT}/lib/libLLVM.dylib"      "$PREFIX/lib/"
+          cp -L "${TOPO_LLDB_LLVM_ROOT}/lib/libclang-cpp.dylib" "$PREFIX/lib/"
           for rp in $(otool -l "$BIN" | awk '/LC_RPATH/{f=1} f&&/ path /{print $2; f=0}'); do
             case "$rp" in @loader_path*) ;; *) install_name_tool -delete_rpath "$rp" "$BIN" || true ;; esac
           done
