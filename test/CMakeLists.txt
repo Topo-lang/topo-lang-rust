@@ -1,5 +1,6 @@
 # Lang type tests (header-only, no LLVM)
 add_executable(topo-lang-rust-tests
+    unit/WholeExternalTypeTest.cpp
     unit/RustStubGeneratorTest.cpp
     unit/RustSymbolExtractorTest.cpp
 )
